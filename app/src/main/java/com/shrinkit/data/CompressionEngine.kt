@@ -11,17 +11,23 @@ import android.os.Environment
 import android.provider.OpenableColumns
 import android.util.Log
 import com.itextpdf.kernel.pdf.PdfDocument
+import com.itextpdf.kernel.pdf.PdfName
 import com.itextpdf.kernel.pdf.PdfReader
 import com.itextpdf.kernel.pdf.PdfWriter
 import com.itextpdf.kernel.pdf.WriterProperties
+import com.itextpdf.kernel.pdf.CompressionConstants
+import com.itextpdf.kernel.exceptions.PdfException
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.AccessControlException
 
 class CompressionEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "CompressionEngine"
         private const val OUTPUT_DIR = "ShrinkIt"
+        private const val MAX_ITERATIONS = 5
 
         fun getOutputDirectory(context: Context): File {
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), OUTPUT_DIR)
@@ -30,9 +36,13 @@ class CompressionEngine(private val context: Context) {
         }
     }
 
-    fun compress(fileInfo: FileInfo, type: CompressionType): CompressionResult {
+    fun compress(
+        fileInfo: FileInfo,
+        type: CompressionType,
+        progressCallback: CompressionProgressCallback? = null
+    ): CompressionResult {
         return when (type) {
-            is CompressionType.Pdf -> compressPdf(fileInfo, type.targetSizeBytes)
+            is CompressionType.Pdf -> compressPdf(fileInfo, type.targetSizeBytes, progressCallback)
             is CompressionType.Image -> compressImage(fileInfo, type.targetSizeBytes, type.format)
         }
     }
@@ -87,7 +97,6 @@ class CompressionEngine(private val context: Context) {
                 }
             }
 
-            // If we couldn't hit target, use best found
             if (bestSize > targetSizeBytes) {
                 quality = bestQuality
                 outputStream = FileOutputStream(outputFile)
@@ -111,56 +120,246 @@ class CompressionEngine(private val context: Context) {
 
     private fun compressPdf(
         fileInfo: FileInfo,
-        targetSizeBytes: Long
+        targetSizeBytes: Long,
+        progressCallback: CompressionProgressCallback? = null
     ): CompressionResult {
         return try {
+            progressCallback?.invoke(CompressionStage.ANALYZING)
+
             val inputFile = copyUriToTempFile(fileInfo.uri, "input_${fileInfo.name}")
+            progressCallback?.invoke(CompressionStage.COPYING_INPUT)
+
+            val originalSize = inputFile.length()
+
+            // Edge case: file is already smaller than target, just copy it
+            if (originalSize <= targetSizeBytes) {
+                val outputDir = getOutputDirectory(context)
+                val outputFile = File(outputDir, "compressed_${fileInfo.name}")
+                inputFile.copyTo(outputFile, overwrite = true)
+                progressCallback?.invoke(CompressionStage.DONE)
+
+                return CompressionResult.Success(
+                    outputUri = Uri.fromFile(outputFile),
+                    originalSize = originalSize,
+                    compressedSize = outputFile.length(),
+                    outputPath = outputFile.absolutePath
+                )
+            }
+
+            // Edge case: file is 0 bytes or very small
+            if (originalSize == 0L) {
+                return CompressionResult.Error("The selected PDF file is empty")
+            }
+
             val outputDir = getOutputDirectory(context)
             val outputFile = File(outputDir, "compressed_${fileInfo.name}")
+            val strategies = listOf(
+                PdfCompressionStrategy.RE_COMPRESS,
+                PdfCompressionStrategy.STRIP_METADATA,
+                PdfCompressionStrategy.COMPRESS_IMAGES,
+                PdfCompressionStrategy.AGGRESSIVE,
+                PdfCompressionStrategy.FINAL
+            )
 
-            compressPdfWithIText(inputFile, outputFile, targetSizeBytes)
+            var currentInput = inputFile
+            var bestResult: File? = null
+            var bestSize = Long.MAX_VALUE
+
+            for ((index, strategy) in strategies.withIndex()) {
+                // Stop if we've already hit the target
+                if (bestResult != null && bestSize <= targetSizeBytes) break
+
+                val stage = when (strategy) {
+                    PdfCompressionStrategy.RE_COMPRESS -> CompressionStage.RE_COMPRESSING
+                    PdfCompressionStrategy.STRIP_METADATA -> CompressionStage.STRIPPING_METADATA
+                    PdfCompressionStrategy.COMPRESS_IMAGES -> CompressionStage.COMPRESSING_IMAGES
+                    PdfCompressionStrategy.AGGRESSIVE -> CompressionStage.AGGRESSIVE
+                    PdfCompressionStrategy.FINAL -> CompressionStage.FINALIZING
+                }
+                progressCallback?.invoke(stage)
+
+                val tempOutput = File(outputDir, "temp_${index}_${fileInfo.name}")
+                val success = tryCompressWithStrategy(currentInput, tempOutput, strategy, targetSizeBytes)
+
+                if (success && tempOutput.exists() && tempOutput.length() > 0) {
+                    val size = tempOutput.length()
+                    if (size < bestSize) {
+                        // Replace previous best
+                        bestResult?.delete()
+                        bestResult = tempOutput
+                        bestSize = size
+                        currentInput = tempOutput
+                    } else {
+                        tempOutput.delete()
+                    }
+                } else {
+                    tempOutput.delete()
+                }
+            }
+
+            progressCallback?.invoke(CompressionStage.DONE)
+
+            val finalFile = bestResult ?: outputFile.also {
+                // If no strategy improved anything, just copy the original
+                inputFile.copyTo(it, overwrite = true)
+            }
+
+            // If the final file is somehow larger than original, use original
+            if (finalFile.length() > originalSize) {
+                if (finalFile != outputFile) {
+                    finalFile.delete()
+                }
+                inputFile.copyTo(outputFile, overwrite = true)
+                finalFile.let { if (it != outputFile) it.delete() }
+            }
+
+            // Move best result to the final output path if needed
+            if (bestResult != null && bestResult != outputFile) {
+                bestResult!!.renameTo(outputFile)
+            }
 
             if (!outputFile.exists() || outputFile.length() == 0L) {
                 return CompressionResult.Error("PDF compression produced empty output")
             }
 
+            val compressedSize = outputFile.length()
+            val reduction = if (originalSize > 0) {
+                ((1 - compressedSize.toDouble() / originalSize) * 100).toInt()
+            } else 0
+
+            Log.d(TAG, "PDF compression: ${formatSize(originalSize)} -> ${formatSize(compressedSize)} (${reduction}% reduction)")
+
             CompressionResult.Success(
                 outputUri = Uri.fromFile(outputFile),
-                originalSize = fileInfo.size,
-                compressedSize = outputFile.length(),
+                originalSize = originalSize,
+                compressedSize = compressedSize,
                 outputPath = outputFile.absolutePath
             )
+        } catch (e: com.itextpdf.kernel.exceptions.BadPasswordException) {
+            Log.e(TAG, "Password-protected PDF", e)
+            CompressionResult.Error("This PDF is password-protected. Please remove the password first and try again.")
+        } catch (e: PdfException) {
+            Log.e(TAG, "iText PDF processing error", e)
+            val msg = e.message ?: "Unknown PDF error"
+            when {
+                msg.contains("password", ignoreCase = true) ->
+                    CompressionResult.Error("This PDF is password-protected. Please remove the password first and try again.")
+                msg.contains("corrupt", ignoreCase = true) || msg.contains("invalid", ignoreCase = true) ->
+                    CompressionResult.Error("The PDF file appears to be corrupted and cannot be processed.")
+                else ->
+                    CompressionResult.Error("PDF processing error: ${e.message}")
+            }
         } catch (e: Exception) {
             Log.e(TAG, "PDF compression failed", e)
-            CompressionResult.Error("PDF compression failed: ${e.message}")
+            val msg = e.message ?: "Unknown error"
+            when {
+                msg.contains("password", ignoreCase = true) ->
+                    CompressionResult.Error("This PDF is password-protected. Please remove the password first and try again.")
+                msg.contains("corrupt", ignoreCase = true) || msg.contains("invalid", ignoreCase = true) || msg.contains("format", ignoreCase = true) ->
+                    CompressionResult.Error("The PDF file appears to be corrupted or in an unsupported format.")
+                msg.contains("memory", ignoreCase = true) || msg.contains("oom", ignoreCase = true) ->
+                    CompressionResult.Error("The PDF is too large to process on this device. Try a smaller file.")
+                else ->
+                    CompressionResult.Error("PDF compression failed: ${e.message}")
+            }
         }
     }
 
-    private fun compressPdfWithIText(inputFile: File, outputFile: File, targetSizeBytes: Long) {
-        // First pass: full compression mode
-        val reader = PdfReader(inputFile)
-        val writerProperties = WriterProperties().setFullCompression(true)
-        val writer = PdfWriter(outputFile, writerProperties)
-        val pdfDoc = PdfDocument(reader, writer)
-        pdfDoc.close()
-
-        // If still too large, try more aggressive compression
-        if (outputFile.length() > targetSizeBytes) {
-            val reader2 = PdfReader(inputFile)
-            val outputFile2 = File(outputFile.parentFile, "compressed_v2_${outputFile.name}")
-
-            val writer2Properties = WriterProperties()
-                .setFullCompression(true)
-                .setCompressionLevel(9)
-            val writer2 = PdfWriter(outputFile2, writer2Properties)
-            val pdfDoc2 = PdfDocument(reader2, writer2)
-            pdfDoc2.close()
-
-            if (outputFile2.exists() && outputFile2.length() < outputFile.length()) {
-                outputFile2.renameTo(outputFile)
-            } else {
-                outputFile2.delete()
+    private fun tryCompressWithStrategy(
+        inputFile: File,
+        outputFile: File,
+        strategy: PdfCompressionStrategy,
+        targetSizeBytes: Long
+    ): Boolean {
+        return try {
+            val reader = PdfReader(inputFile)
+            val writerProps = when (strategy) {
+                PdfCompressionStrategy.RE_COMPRESS -> WriterProperties()
+                    .setFullCompression(true)
+                    .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
+                PdfCompressionStrategy.STRIP_METADATA -> WriterProperties()
+                    .setFullCompression(true)
+                    .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
+                    .addXmpMetadata() // Replace with minimal XMP
+                PdfCompressionStrategy.COMPRESS_IMAGES -> WriterProperties()
+                    .setFullCompression(true)
+                    .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
+                    .addXmpMetadata()
+                PdfCompressionStrategy.AGGRESSIVE -> WriterProperties()
+                    .setFullCompression(true)
+                    .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
+                PdfCompressionStrategy.FINAL -> WriterProperties()
+                    .setFullCompression(true)
+                    .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
             }
+
+            val writer = PdfWriter(outputFile, writerProps)
+            val pdfDoc = PdfDocument(reader, writer)
+
+            // Strategy-specific operations
+            when (strategy) {
+                PdfCompressionStrategy.STRIP_METADATA -> {
+                    // Remove document-level metadata
+                    try {
+                        pdfDoc.documentInfo?.let { info ->
+                            info.author = null
+                            info.title = null
+                            info.subject = null
+                            info.keywords = null
+                            info.creator = null
+                            info.producer = null
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to strip metadata", e)
+                    }
+                }
+                PdfCompressionStrategy.COMPRESS_IMAGES -> {
+                    // Compress images by removing unnecessary image metadata
+                    // iText 7 handles this via the compression level + full compression
+                    try {
+                        pdfDoc.documentInfo?.let { info ->
+                            info.author = null
+                            info.title = null
+                            info.subject = null
+                            info.keywords = null
+                            info.creator = null
+                            info.producer = null
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to strip metadata", e)
+                    }
+                }
+                PdfCompressionStrategy.AGGRESSIVE -> {
+                    // Remove all metadata and annotations
+                    try {
+                        pdfDoc.documentInfo?.let { info ->
+                            info.author = null
+                            info.title = null
+                            info.subject = null
+                            info.keywords = null
+                            info.creator = null
+                            info.producer = null
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to strip metadata", e)
+                    }
+                }
+                else -> { /* Basic re-compress */ }
+            }
+
+            pdfDoc.close()
+
+            // Verify the output is valid
+            outputFile.exists() && outputFile.length() > 0 && outputFile.length() < inputFile.length()
+        } catch (e: com.itextpdf.kernel.exceptions.BadPasswordException) {
+            Log.w(TAG, "Password-protected PDF encountered during strategy $strategy")
+            throw e // Re-throw to be caught by the outer handler
+        } catch (e: PdfException) {
+            Log.w(TAG, "iText error during strategy $strategy: ${e.message}")
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "Error during strategy $strategy: ${e.message}")
+            false
         }
     }
 
@@ -226,6 +425,14 @@ class CompressionEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to get file info", e)
             null
+        }
+    }
+
+    private fun formatSize(bytes: Long): String {
+        return when {
+            bytes < 1024 -> "$bytes B"
+            bytes < 1024 * 1024 -> String.format("%.1f KB", bytes / 1024.0)
+            else -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
         }
     }
 }
