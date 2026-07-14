@@ -4,7 +4,6 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.FileUpload
@@ -13,7 +12,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.shrinkit.data.*
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +37,7 @@ fun CompressScreen(
     }
     var isCompressing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<CompressionResult?>(null) }
+    var currentStage by remember { mutableStateOf<CompressionStage?>(null) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -84,7 +83,7 @@ fun CompressScreen(
 
             // File picker area
             Card(
-                onClick = { filePickerLauncher.launch(mimeTypes) },
+                onClick = { if (!isCompressing) filePickerLauncher.launch(mimeTypes) },
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
                     containerColor = if (selectedFileInfo != null)
@@ -140,7 +139,8 @@ fun CompressScreen(
                     is CompressionType.Image -> 0.1f..10f
                 },
                 steps = 0,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !isCompressing
             )
 
             Text(
@@ -150,6 +150,21 @@ fun CompressScreen(
             )
 
             Spacer(modifier = Modifier.height(24.dp))
+
+            // Progress indicator during compression
+            if (isCompressing && currentStage != null) {
+                LinearProgressIndicator(
+                    progress = { currentStage!!.progressWeight / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = currentStage!!.label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
 
             // Compress button
             Button(
@@ -161,6 +176,7 @@ fun CompressScreen(
 
                     isCompressing = true
                     result = null
+                    currentStage = CompressionStage.ANALYZING
 
                     val targetBytes = (sliderValue * 1024 * 1024).toLong()
                     val compressionType = when (type) {
@@ -170,9 +186,16 @@ fun CompressScreen(
 
                     scope.launch {
                         val compressionResult = withContext(Dispatchers.Default) {
-                            compressionEngine.compress(selectedFileInfo!!, compressionType)
+                            compressionEngine.compress(
+                                fileInfo = selectedFileInfo!!,
+                                type = compressionType,
+                                progressCallback = { stage ->
+                                    currentStage = stage
+                                }
+                            )
                         }
                         isCompressing = false
+                        currentStage = null
                         result = compressionResult
                     }
                 },
@@ -207,7 +230,9 @@ fun CompressScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             Text("Original: ${formatSize(compressionResult.originalSize)}")
                             Text("Compressed: ${formatSize(compressionResult.compressedSize)}")
-                            val reduction = ((1 - compressionResult.compressedSize.toDouble() / compressionResult.originalSize) * 100).toInt()
+                            val reduction = if (compressionResult.originalSize > 0) {
+                                ((1 - compressionResult.compressedSize.toDouble() / compressionResult.originalSize) * 100).toInt()
+                            } else 0
                             Text("Reduced by $reduction%", color = MaterialTheme.colorScheme.primary)
                         }
                     }
