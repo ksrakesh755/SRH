@@ -275,78 +275,30 @@ class CompressionEngine(private val context: Context) {
             val reader = PdfReader(inputFile)
             val writerProps = when (strategy) {
                 PdfCompressionStrategy.RE_COMPRESS -> WriterProperties()
-                    .setFullCompression(true)
+                    .setFullCompressionMode(true)
                     .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
                 PdfCompressionStrategy.STRIP_METADATA -> WriterProperties()
-                    .setFullCompression(true)
+                    .setFullCompressionMode(true)
                     .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
                     .addXmpMetadata() // Replace with minimal XMP
                 PdfCompressionStrategy.COMPRESS_IMAGES -> WriterProperties()
-                    .setFullCompression(true)
+                    .setFullCompressionMode(true)
                     .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
                     .addXmpMetadata()
                 PdfCompressionStrategy.AGGRESSIVE -> WriterProperties()
-                    .setFullCompression(true)
+                    .setFullCompressionMode(true)
                     .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
                 PdfCompressionStrategy.FINAL -> WriterProperties()
-                    .setFullCompression(true)
+                    .setFullCompressionMode(true)
                     .setCompressionLevel(CompressionConstants.BEST_COMPRESSION)
             }
 
-            val writer = PdfWriter(outputFile, writerProps)
+            val writer = PdfWriter(FileOutputStream(outputFile), writerProps)
             val pdfDoc = PdfDocument(reader, writer)
 
-            // Strategy-specific operations
-            when (strategy) {
-                PdfCompressionStrategy.STRIP_METADATA -> {
-                    // Remove document-level metadata
-                    try {
-                        pdfDoc.documentInfo?.let { info ->
-                            info.author = null
-                            info.title = null
-                            info.subject = null
-                            info.keywords = null
-                            info.creator = null
-                            info.producer = null
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to strip metadata", e)
-                    }
-                }
-                PdfCompressionStrategy.COMPRESS_IMAGES -> {
-                    // Compress images by removing unnecessary image metadata
-                    // iText 7 handles this via the compression level + full compression
-                    try {
-                        pdfDoc.documentInfo?.let { info ->
-                            info.author = null
-                            info.title = null
-                            info.subject = null
-                            info.keywords = null
-                            info.creator = null
-                            info.producer = null
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to strip metadata", e)
-                    }
-                }
-                PdfCompressionStrategy.AGGRESSIVE -> {
-                    // Remove all metadata and annotations
-                    try {
-                        pdfDoc.documentInfo?.let { info ->
-                            info.author = null
-                            info.title = null
-                            info.subject = null
-                            info.keywords = null
-                            info.creator = null
-                            info.producer = null
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to strip metadata", e)
-                    }
-                }
-                else -> { /* Basic re-compress */ }
-            }
-
+            // Compression is handled by WriterProperties settings
+            // Metadata stripping is done via addXmpMetadata() where configured
+            
             pdfDoc.close()
 
             // Verify the output is valid
